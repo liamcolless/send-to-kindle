@@ -45,6 +45,37 @@ for env_path in [Path.home() / ".kindle.env", Path(__file__).parent / ".kindle.e
         break
 
 
+# Constants ---------------------------------------------------------------
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+IMAGE_USER_AGENT = "Mozilla/5.0"
+
+# Patterns in image src that indicate junk (logos, icons, trackers) we skip.
+IMAGE_SKIP_PATTERNS = ["logo", "icon", "avatar", "badge", "sprite", "ad-", "pixel", "tracking", "data:"]
+
+# Inline stylesheet + structure for the epub chapter HTML.
+CHAPTER_HTML_TEMPLATE = """
+<html><head><title>{title}</title>
+<style>
+body {{ font-family: Georgia, serif; line-height: 1.6; margin: 5% 8%; }}
+img {{ max-width: 100%; height: auto; }}
+h1 {{ font-size: 1.6em; }}
+</style>
+</head>
+<body>
+<h1>{title}</h1>
+<p><small>{byline}</small></p>
+<hr/>
+{body}
+</body></html>
+"""
+
+
+# Article fetching --------------------------------------------------------
+
 def fetch_article(url: str) -> tuple[str, str | None, str | None, str, list[dict]]:
     """Fetch URL and extract article with inline images using Mozilla Readability.
     Returns (title, author, sitename, html_with_inline_images, cover_images).
@@ -53,9 +84,7 @@ def fetch_article(url: str) -> tuple[str, str | None, str | None, str, list[dict
     from readability import Document
     from bs4 import BeautifulSoup
 
-    resp = requests.get(url, headers={
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    }, timeout=15)
+    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
     if resp.status_code != 200:
         print(f"Error: Could not fetch {url} (HTTP {resp.status_code})")
         sys.exit(1)
@@ -98,12 +127,11 @@ def fetch_article(url: str) -> tuple[str, str | None, str | None, str, list[dict
     # Download images and embed in epub
     downloaded_images = []
     seen_urls = set()
-    skip_patterns = ["logo", "icon", "avatar", "badge", "sprite", "ad-", "pixel", "tracking", "data:"]
 
     for img in soup.find_all("img"):
         src = img.get("src") or img.get("data-src") or ""
 
-        if not src or any(p in src.lower() for p in skip_patterns):
+        if not src or any(p in src.lower() for p in IMAGE_SKIP_PATTERNS):
             img.decompose()
             continue
 
@@ -114,7 +142,7 @@ def fetch_article(url: str) -> tuple[str, str | None, str | None, str, list[dict
         seen_urls.add(src)
 
         try:
-            img_resp = requests.get(src, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            img_resp = requests.get(src, timeout=10, headers={"User-Agent": IMAGE_USER_AGENT})
             if img_resp.status_code != 200:
                 img.decompose()
                 continue
@@ -161,6 +189,8 @@ def fetch_article(url: str) -> tuple[str, str | None, str | None, str, list[dict
     return title, author, sitename, article_html, downloaded_images
 
 
+# Utilities --------------------------------------------------------------
+
 def sanitize_filename(name: str) -> str:
     """Make a string safe for use as a filename."""
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
@@ -168,6 +198,8 @@ def sanitize_filename(name: str) -> str:
     name = re.sub(r"\s+", " ", name)
     return name[:80] if name else "article"
 
+
+# Cover image generation -------------------------------------------------
 
 def _make_cover(image_data: bytes, title: str, author: str | None, sitename: str | None = None) -> bytes:
     """Create cover with image and text overlay at the bottom."""
@@ -230,6 +262,8 @@ def _make_cover(image_data: bytes, title: str, author: str | None, sitename: str
     return buf.getvalue()
 
 
+# Epub construction ------------------------------------------------------
+
 def create_epub(title: str, author: str | None, sitename: str | None, html: str, url: str, images: list[dict]) -> str:
     """Create an epub file from article HTML with inline images. Returns file path."""
     from ebooklib import epub
@@ -256,22 +290,9 @@ def create_epub(title: str, author: str | None, sitename: str | None, html: str,
         book.add_item(epub_img)
 
     # Create chapter — article HTML already has images inline
+    byline = f"{author or ''}{' — ' + sitename if sitename else ''}"
     chapter = epub.EpubHtml(title=title, file_name="article.xhtml", lang="en")
-    chapter.content = f"""
-    <html><head><title>{title}</title>
-    <style>
-    body {{ font-family: Georgia, serif; line-height: 1.6; margin: 5% 8%; }}
-    img {{ max-width: 100%; height: auto; }}
-    h1 {{ font-size: 1.6em; }}
-    </style>
-    </head>
-    <body>
-    <h1>{title}</h1>
-    <p><small>{author or ''}{' — ' + sitename if sitename else ''}</small></p>
-    <hr/>
-    {html}
-    </body></html>
-    """
+    chapter.content = CHAPTER_HTML_TEMPLATE.format(title=title, byline=byline, body=html)
 
     book.add_item(chapter)
     book.toc = [chapter]
@@ -283,6 +304,8 @@ def create_epub(title: str, author: str | None, sitename: str | None, html: str,
     epub.write_epub(tmp.name, book)
     return tmp.name
 
+
+# Email delivery ---------------------------------------------------------
 
 def send_to_kindle(epub_path: str, title: str):
     """Email the epub to Kindle."""
@@ -320,6 +343,8 @@ def send_to_kindle(epub_path: str, title: str):
 
     print(f"Sent to {KINDLE_EMAIL}")
 
+
+# Amazon verification handling -------------------------------------------
 
 def auto_verify_kindle():
     """Check Gmail for Amazon's Kindle verification email and click the verify link."""
@@ -394,7 +419,7 @@ def auto_verify_kindle():
                 print("\nVerifying...", end=" ", flush=True)
                 session = requests.Session()
                 session.headers.update({
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "User-Agent": USER_AGENT,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.9",
                 })
@@ -417,6 +442,8 @@ def auto_verify_kindle():
     print("\nNo verification email found — check your inbox manually.")
     return False
 
+
+# CLI entry point --------------------------------------------------------
 
 def main():
     if len(sys.argv) < 2:
