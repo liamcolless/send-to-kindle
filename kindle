@@ -1,0 +1,452 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["readability-lxml", "lxml", "ebooklib", "beautifulsoup4", "requests", "Pillow"]
+# ///
+"""Send articles to Kindle. Fetches URL, extracts clean content with inline images, converts to epub, emails to Kindle.
+
+Uses Mozilla Readability (same engine as Firefox Reader View and Kindle's own extension)
+to extract article content with images preserved inline.
+"""
+
+import os
+import re
+import sys
+import smtplib
+import imaplib
+import email as email_lib
+import tempfile
+import time
+import hashlib
+import unicodedata
+from email.mime.multipart import MIMEMultipart
+from email.mime.base import MIMEBase
+from email.mime.text import MIMEText
+from email import encoders
+from pathlib import Path
+from urllib.parse import urljoin
+
+# Config — set via ~/.kindle.env or environment variables
+KINDLE_EMAIL = os.environ.get("KINDLE_EMAIL", "")
+GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "")
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
+
+# Try loading from .env file in script directory or home
+for env_path in [Path.home() / ".kindle.env", Path(__file__).parent / ".kindle.env"]:
+    if env_path.exists():
+        for line in env_path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, val = line.split("=", 1)
+                os.environ.setdefault(key.strip(), val.strip())
+        KINDLE_EMAIL = os.environ.get("KINDLE_EMAIL", KINDLE_EMAIL)
+        GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", GMAIL_ADDRESS)
+        GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", GMAIL_APP_PASSWORD)
+        break
+
+
+def fetch_article(url: str) -> tuple[str, str | None, str | None, str, list[dict]]:
+    """Fetch URL and extract article with inline images using Mozilla Readability.
+    Returns (title, author, sitename, html_with_inline_images, cover_images).
+    """
+    import requests
+    from readability import Document
+    from bs4 import BeautifulSoup
+
+    resp = requests.get(url, headers={
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }, timeout=15)
+    if resp.status_code != 200:
+        print(f"Error: Could not fetch {url} (HTTP {resp.status_code})")
+        sys.exit(1)
+
+    raw_html = resp.text
+
+    # Use Readability to extract article (preserves images inline)
+    doc = Document(raw_html)
+    title = doc.short_title() or "Article"
+    article_html = doc.summary()
+
+    if not article_html:
+        print("Error: Could not extract article content")
+        sys.exit(1)
+
+    # Parse the extracted HTML to get metadata and fix images
+    soup = BeautifulSoup(article_html, "html.parser")
+
+    # Get author and sitename from the original page's meta tags
+    raw_soup = BeautifulSoup(raw_html, "html.parser")
+    author = None
+    sitename = None
+
+    # Author from meta tags
+    for meta in raw_soup.find_all("meta"):
+        name = meta.get("name", "").lower()
+        prop = meta.get("property", "").lower()
+        content = meta.get("content", "")
+        if name == "author" or prop == "article:author":
+            author = content
+        if prop == "og:site_name":
+            sitename = content
+
+    # If no author from meta, try byline class
+    if not author:
+        byline = raw_soup.find(class_=re.compile("byline|author"))
+        if byline:
+            author = byline.get_text(strip=True)
+
+    # Download images and embed in epub
+    downloaded_images = []
+    seen_urls = set()
+    skip_patterns = ["logo", "icon", "avatar", "badge", "sprite", "ad-", "pixel", "tracking", "data:"]
+
+    for img in soup.find_all("img"):
+        src = img.get("src") or img.get("data-src") or ""
+
+        if not src or any(p in src.lower() for p in skip_patterns):
+            img.decompose()
+            continue
+
+        src = urljoin(url, src)
+
+        if src in seen_urls:
+            continue
+        seen_urls.add(src)
+
+        try:
+            img_resp = requests.get(src, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            if img_resp.status_code != 200:
+                img.decompose()
+                continue
+            content_type = img_resp.headers.get("content-type", "")
+            if "image" not in content_type:
+                img.decompose()
+                continue
+            if "svg" in content_type:
+                img.decompose()
+                continue
+
+            ext = "jpg"
+            if "png" in content_type: ext = "png"
+            elif "gif" in content_type: ext = "gif"
+            elif "webp" in content_type: ext = "webp"
+
+            filename = hashlib.md5(src.encode()).hexdigest()[:12] + f".{ext}"
+
+            downloaded_images.append({
+                "filename": filename,
+                "data": img_resp.content,
+                "alt": img.get("alt", ""),
+                "media_type": f"image/{ext}",
+            })
+
+            # Update the img src to point to the epub image path
+            img["src"] = f"images/{filename}"
+            img["style"] = "max-width:100%;height:auto;"
+            # Remove srcset and other attributes that won't work in epub
+            for attr in ["srcset", "data-src", "loading", "decoding", "sizes", "class"]:
+                if img.has_attr(attr):
+                    del img[attr]
+
+        except Exception:
+            img.decompose()
+            continue
+
+    # Clean up the HTML
+    for tag in soup.find_all(["script", "style", "iframe", "noscript"]):
+        tag.decompose()
+
+    article_html = str(soup)
+    print(f"Images: {len(downloaded_images)} downloaded (inline)")
+    return title, author, sitename, article_html, downloaded_images
+
+
+def sanitize_filename(name: str) -> str:
+    """Make a string safe for use as a filename."""
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    name = re.sub(r"[^\w\s\-.]", "", name).strip()
+    name = re.sub(r"\s+", " ", name)
+    return name[:80] if name else "article"
+
+
+def _make_cover(image_data: bytes, title: str, author: str | None, sitename: str | None = None) -> bytes:
+    """Create cover with image and text overlay at the bottom."""
+    from PIL import Image, ImageDraw, ImageFont
+    import io
+    import textwrap
+
+    img = Image.open(io.BytesIO(image_data)).convert("RGB")
+
+    target_w, target_h = 1600, 2560
+    img = img.resize((target_w, int(target_w * img.height / img.width)), Image.LANCZOS)
+
+    cover = Image.new("RGB", (target_w, target_h), (20, 20, 20))
+    if img.height >= target_h:
+        crop_top = (img.height - target_h) // 2
+        cover.paste(img.crop((0, crop_top, target_w, crop_top + target_h)), (0, 0))
+    else:
+        cover.paste(img, (0, 0))
+
+    draw = ImageDraw.Draw(cover)
+
+    try:
+        font_title = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 120)
+        font_meta = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 56)
+    except OSError:
+        font_title = ImageFont.load_default(size=120)
+        font_meta = ImageFont.load_default(size=56)
+
+    padding = 80
+    wrapped = textwrap.wrap(title, width=20)
+    line_height = 140
+    meta_lines = 1 if author else 0
+    meta_lines += 1 if sitename else 0
+    text_block_h = (len(wrapped) * line_height) + (meta_lines * 70) + padding * 3
+
+    gradient_top = target_h - text_block_h - 200
+    for y in range(gradient_top, target_h):
+        progress = (y - gradient_top) / (target_h - gradient_top)
+        opacity = int(200 * progress)
+        draw.line([(0, y), (target_w, y)], fill=(0, 0, 0, opacity))
+
+    solid_top = target_h - text_block_h
+    draw.rectangle([(0, solid_top), (target_w, target_h)], fill=(0, 0, 0))
+
+    y = solid_top + padding
+    for line in wrapped:
+        draw.text((padding, y), line, fill="white", font=font_title)
+        y += line_height
+
+    y += 20
+    if author:
+        draw.text((padding, y), author, fill=(180, 180, 180), font=font_meta)
+        y += 70
+
+    if sitename:
+        draw.text((padding, y), sitename, fill=(120, 120, 120), font=font_meta)
+
+    buf = io.BytesIO()
+    cover.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def create_epub(title: str, author: str | None, sitename: str | None, html: str, url: str, images: list[dict]) -> str:
+    """Create an epub file from article HTML with inline images. Returns file path."""
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier(url)
+    book.set_title(title)
+    book.set_language("en")
+    if author:
+        book.add_author(author)
+
+    # Set first image as cover (with different filename to avoid duplicate)
+    if images:
+        cover = images[0]
+        cover_data = _make_cover(cover["data"], title, author, sitename)
+        book.set_cover("images/cover.jpg", cover_data, create_page=False)
+
+    # Add all images to epub
+    for img in images:
+        epub_img = epub.EpubImage()
+        epub_img.file_name = f"images/{img['filename']}"
+        epub_img.media_type = img["media_type"]
+        epub_img.content = img["data"]
+        book.add_item(epub_img)
+
+    # Create chapter — article HTML already has images inline
+    chapter = epub.EpubHtml(title=title, file_name="article.xhtml", lang="en")
+    chapter.content = f"""
+    <html><head><title>{title}</title>
+    <style>
+    body {{ font-family: Georgia, serif; line-height: 1.6; margin: 5% 8%; }}
+    img {{ max-width: 100%; height: auto; }}
+    h1 {{ font-size: 1.6em; }}
+    </style>
+    </head>
+    <body>
+    <h1>{title}</h1>
+    <p><small>{author or ''}{' — ' + sitename if sitename else ''}</small></p>
+    <hr/>
+    {html}
+    </body></html>
+    """
+
+    book.add_item(chapter)
+    book.toc = [chapter]
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = [chapter]
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".epub", delete=False)
+    epub.write_epub(tmp.name, book)
+    return tmp.name
+
+
+def send_to_kindle(epub_path: str, title: str):
+    """Email the epub to Kindle."""
+    missing = [k for k, v in [
+        ("GMAIL_APP_PASSWORD", GMAIL_APP_PASSWORD),
+        ("GMAIL_ADDRESS", GMAIL_ADDRESS),
+        ("KINDLE_EMAIL", KINDLE_EMAIL),
+    ] if not v]
+    if missing:
+        print(f"Error: missing config: {', '.join(missing)}")
+        print("Create ~/.kindle.env with:")
+        print("  GMAIL_APP_PASSWORD=your-16-char-app-password")
+        print("  GMAIL_ADDRESS=you@gmail.com")
+        print("  KINDLE_EMAIL=you@kindle.com")
+        sys.exit(1)
+
+    msg = MIMEMultipart()
+    msg["From"] = GMAIL_ADDRESS
+    msg["To"] = KINDLE_EMAIL
+    msg["Subject"] = "Convert"
+
+    msg.attach(MIMEText("", "plain"))
+
+    with open(epub_path, "rb") as f:
+        attachment = MIMEBase("application", "epub+zip")
+        attachment.set_payload(f.read())
+        encoders.encode_base64(attachment)
+        filename = f"{sanitize_filename(title)}.epub"
+        attachment.add_header("Content-Disposition", f"attachment; filename=\"{filename}\"")
+        msg.attach(attachment)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        server.send_message(msg)
+
+    print(f"Sent to {KINDLE_EMAIL}")
+
+
+def auto_verify_kindle():
+    """Check Gmail for Amazon's Kindle verification email and click the verify link."""
+    import requests
+    from html.parser import HTMLParser
+    from email.utils import parsedate_to_datetime
+
+    class LinkFinder(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self._href = None
+            self.verify_url = None
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                for k, v in attrs:
+                    if k == "href":
+                        self._href = v
+        def handle_data(self, data):
+            if self._href and "verify" in data.lower() and "request" in data.lower():
+                self.verify_url = self._href
+            self._href = None
+
+    send_time = time.time()
+    print("Waiting for verification email...", end="", flush=True)
+
+    for attempt in range(12):
+        time.sleep(5)
+        print(".", end="", flush=True)
+
+        mail = None
+        try:
+            mail = imaplib.IMAP4_SSL("imap.gmail.com")
+            mail.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+            mail.select("INBOX")
+
+            _, data = mail.search(None, '(FROM "do-not-reply@amazon.com" SUBJECT "Verify your Send to Kindle")')
+            msg_ids = data[0].split()
+
+            if not msg_ids:
+                mail.logout()
+                continue
+
+            _, msg_data = mail.fetch(msg_ids[-1], "(RFC822)")
+            msg = email_lib.message_from_bytes(msg_data[0][1])
+
+            try:
+                msg_time = parsedate_to_datetime(msg.get("Date", "")).timestamp()
+                if msg_time < send_time - 60:
+                    mail.logout()
+                    continue
+            except Exception:
+                pass
+
+            body = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    if part.get_content_type() == "text/html":
+                        body = part.get_payload(decode=True).decode("utf-8", errors="ignore")
+                        break
+            else:
+                body = msg.get_payload(decode=True).decode("utf-8", errors="ignore")
+
+            parser = LinkFinder()
+            parser.feed(body)
+
+            # Delete verification email
+            mail.store(msg_ids[-1], "+FLAGS", "\\Deleted")
+            mail.expunge()
+            mail.logout()
+
+            if parser.verify_url:
+                print("\nVerifying...", end=" ", flush=True)
+                session = requests.Session()
+                session.headers.update({
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                })
+                resp = session.get(parser.verify_url, timeout=15, allow_redirects=True)
+                if resp.status_code == 200:
+                    print("Verified!")
+                    return True
+                else:
+                    print(f"Failed (HTTP {resp.status_code})")
+                    return False
+
+        except Exception:
+            if mail:
+                try:
+                    mail.logout()
+                except Exception:
+                    pass
+            continue
+
+    print("\nNo verification email found — check your inbox manually.")
+    return False
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: kindle <url>")
+        print("Example: kindle https://example.com/article")
+        sys.exit(1)
+
+    url = sys.argv[1]
+    print(f"Fetching: {url}")
+    title, author, sitename, html, images = fetch_article(url)
+    print(f"Title: {title}")
+    if author:
+        print(f"Author: {author}")
+    if sitename:
+        print(f"Source: {sitename}")
+
+    print("Creating epub...")
+    epub_path = create_epub(title, author, sitename, html, url, images)
+    print(f"Epub: {epub_path}")
+
+    print("Sending to Kindle...")
+    send_to_kindle(epub_path, title)
+
+    # Cleanup
+    os.unlink(epub_path)
+
+    # Auto-verify the Kindle delivery request
+    auto_verify_kindle()
+    print("Done!")
+
+
+if __name__ == "__main__":
+    main()
